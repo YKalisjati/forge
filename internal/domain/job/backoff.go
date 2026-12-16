@@ -48,7 +48,7 @@ func (b BackoffPolicy) NextDelay(attempt int) time.Duration {
 	// Full jitter in [0, BaseInterval]
 	var jitter time.Duration
 	if base > 0 {
-		jitter = time.Duration(rand.Int63n(int64(base)))
+		jitter = time.Duration(rand.Int63n(int64(base))) //nolint:gosec // G404: non-cryptographic jitter for retry backoff
 	}
 
 	delay := baseDelay + jitter

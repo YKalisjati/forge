@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/url"
 	"os"
 	"strconv"
@@ -42,11 +43,19 @@ type AppConfig struct {
 
 // APIConfig represents HTTP API settings.
 type APIConfig struct {
-	Port            int           `json:"port"`
-	ShutdownTimeout time.Duration `json:"shutdown_timeout"`
-	ReadTimeout     time.Duration `json:"read_timeout"`
-	WriteTimeout    time.Duration `json:"write_timeout"`
-	MaxPayloadBytes int64         `json:"max_payload_bytes"`
+	Port               int           `json:"port"`
+	ShutdownTimeout    time.Duration `json:"shutdown_timeout"`
+	ReadTimeout        time.Duration `json:"read_timeout"`
+	ReadHeaderTimeout  time.Duration `json:"read_header_timeout"`
+	WriteTimeout       time.Duration `json:"write_timeout"`
+	IdleTimeout        time.Duration `json:"idle_timeout"`
+	MaxHeaderBytes     int           `json:"max_header_bytes"`
+	MaxPayloadBytes    int64         `json:"max_payload_bytes"`
+	AuthEnabled        bool          `json:"auth_enabled"`
+	AuthKeys           []string      `json:"-"` // Never serialized in JSON
+	ProtectMetrics     bool          `json:"protect_metrics"`
+	TrustedProxies     []string      `json:"trusted_proxies"`
+	CORSAllowedOrigins []string      `json:"cors_allowed_origins"`
 }
 
 // PostgresConfig represents PostgreSQL connection settings.
@@ -82,18 +91,24 @@ type RabbitMQConfig struct {
 	User           string `json:"user"`
 	Password       string `json:"-"` // Never serialized in JSON
 	VHost          string `json:"vhost"`
+	TLSEnabled     bool   `json:"tls_enabled"`
 	Exchange       string `json:"exchange"`
 	Queue          string `json:"queue"`
 	DLQ            string `json:"dlq"`
 }
 
-// URL returns an AMQP connection URL.
+// URL returns an AMQP or AMQPS connection URL.
 func (r RabbitMQConfig) URL() string {
 	vhost := r.VHost
 	if !strings.HasPrefix(vhost, "/") {
 		vhost = "/" + vhost
 	}
-	return fmt.Sprintf("amqp://%s:%s@%s:%d%s",
+	scheme := "amqp"
+	if r.TLSEnabled {
+		scheme = "amqps"
+	}
+	return fmt.Sprintf("%s://%s:%s@%s:%d%s",
+		scheme,
 		url.QueryEscape(r.User),
 		url.QueryEscape(r.Password),
 		r.Host,
@@ -108,6 +123,7 @@ type RedisConfig struct {
 	Port           int    `json:"port"`
 	Password       string `json:"-"` // Never serialized in JSON
 	DB             int    `json:"db"`
+	TLSEnabled     bool   `json:"tls_enabled"`
 	RateLimitRPS   int    `json:"rate_limit_rps"`
 	RateLimitBurst int    `json:"rate_limit_burst"`
 }
@@ -165,11 +181,19 @@ func loadInternal(loadDotEnv bool) (*Config, error) {
 			LogFormat: strings.ToLower(getEnv("LOG_FORMAT", "json")),
 		},
 		API: APIConfig{
-			Port:            getEnvInt("API_PORT", 8080),
-			ShutdownTimeout: getEnvDuration("API_SHUTDOWN_TIMEOUT", 10*time.Second),
-			ReadTimeout:     getEnvDuration("API_READ_TIMEOUT", 5*time.Second),
-			WriteTimeout:    getEnvDuration("API_WRITE_TIMEOUT", 10*time.Second),
-			MaxPayloadBytes: getEnvInt64("API_MAX_PAYLOAD_BYTES", 1048576),
+			Port:               getEnvInt("API_PORT", 8080),
+			ShutdownTimeout:    getEnvDuration("API_SHUTDOWN_TIMEOUT", 10*time.Second),
+			ReadTimeout:        getEnvDuration("API_READ_TIMEOUT", 5*time.Second),
+			ReadHeaderTimeout:  getEnvDuration("API_READ_HEADER_TIMEOUT", 2*time.Second),
+			WriteTimeout:       getEnvDuration("API_WRITE_TIMEOUT", 10*time.Second),
+			IdleTimeout:        getEnvDuration("API_IDLE_TIMEOUT", 60*time.Second),
+			MaxHeaderBytes:     getEnvInt("API_MAX_HEADER_BYTES", 65536),
+			MaxPayloadBytes:    getEnvInt64("API_MAX_PAYLOAD_BYTES", 1048576),
+			AuthEnabled:        getEnvBool("API_AUTH_ENABLED", false),
+			AuthKeys:           getEnvSlice("API_AUTH_KEYS"),
+			ProtectMetrics:     getEnvBool("API_PROTECT_METRICS", false),
+			TrustedProxies:     getEnvSlice("API_TRUSTED_PROXIES"),
+			CORSAllowedOrigins: getEnvSlice("API_CORS_ALLOWED_ORIGINS"),
 		},
 		Postgres: PostgresConfig{
 			Host:            getEnv("DB_HOST", "localhost"),
@@ -189,6 +213,7 @@ func loadInternal(loadDotEnv bool) (*Config, error) {
 			User:           getEnv("RABBITMQ_USER", "guest"),
 			Password:       getEnv("RABBITMQ_PASSWORD", "guest"),
 			VHost:          getEnv("RABBITMQ_VHOST", "/"),
+			TLSEnabled:     getEnvBool("RABBITMQ_TLS_ENABLED", false),
 			Exchange:       getEnv("RABBITMQ_EXCHANGE", "forge.jobs.direct"),
 			Queue:          getEnv("RABBITMQ_QUEUE", "forge.jobs"),
 			DLQ:            getEnv("RABBITMQ_DLQ", "forge.jobs.dlq"),
@@ -198,6 +223,7 @@ func loadInternal(loadDotEnv bool) (*Config, error) {
 			Port:           getEnvInt("REDIS_PORT", 6379),
 			Password:       getEnv("REDIS_PASSWORD", ""),
 			DB:             getEnvInt("REDIS_DB", 0),
+			TLSEnabled:     getEnvBool("REDIS_TLS_ENABLED", false),
 			RateLimitRPS:   getEnvInt("RATE_LIMIT_RPS", 100),
 			RateLimitBurst: getEnvInt("RATE_LIMIT_BURST", 200),
 		},
@@ -253,11 +279,59 @@ func (c *Config) Validate() error {
 	if c.API.ReadTimeout <= 0 {
 		errs = append(errs, "API_READ_TIMEOUT must be positive")
 	}
+	if c.API.ReadHeaderTimeout <= 0 {
+		errs = append(errs, "API_READ_HEADER_TIMEOUT must be positive")
+	}
 	if c.API.WriteTimeout <= 0 {
 		errs = append(errs, "API_WRITE_TIMEOUT must be positive")
 	}
+	if c.API.IdleTimeout <= 0 {
+		errs = append(errs, "API_IDLE_TIMEOUT must be positive")
+	}
+	if c.API.MaxHeaderBytes <= 0 {
+		errs = append(errs, "API_MAX_HEADER_BYTES must be positive")
+	}
 	if c.API.MaxPayloadBytes <= 0 {
 		errs = append(errs, "API_MAX_PAYLOAD_BYTES must be positive")
+	}
+	if c.API.AuthEnabled && len(c.API.AuthKeys) == 0 {
+		errs = append(errs, "API_AUTH_KEYS must be set when API_AUTH_ENABLED is true")
+	}
+	for _, proxy := range c.API.TrustedProxies {
+		if net.ParseIP(proxy) == nil {
+			if _, _, err := net.ParseCIDR(proxy); err != nil {
+				errs = append(errs, fmt.Sprintf("invalid API_TRUSTED_PROXIES entry: %q (must be valid IP or CIDR)", proxy))
+			}
+		}
+	}
+	if c.API.AuthEnabled {
+		for _, origin := range c.API.CORSAllowedOrigins {
+			if origin == "*" {
+				errs = append(errs, "API_CORS_ALLOWED_ORIGINS cannot contain wildcard '*' when API_AUTH_ENABLED is true")
+			}
+		}
+	}
+
+	// Production security guardrails (OWASP A01/A02/A05/A07)
+	if c.App.Env == EnvProduction {
+		if !c.API.AuthEnabled {
+			errs = append(errs, "API_AUTH_ENABLED must be true in production")
+		}
+		for _, key := range c.API.AuthKeys {
+			if len(key) < 16 {
+				errs = append(errs, "API_AUTH_KEYS entries must be at least 16 characters in production")
+				break
+			}
+		}
+		if strings.EqualFold(c.Postgres.SSLMode, "disable") {
+			errs = append(errs, "DB_SSLMODE cannot be 'disable' in production")
+		}
+		if c.Postgres.Password == "" || c.Postgres.Password == "forge_secret_dev" {
+			errs = append(errs, "DB_PASSWORD must not use empty or default development password in production")
+		}
+		if c.RabbitMQ.Password == "" || c.RabbitMQ.Password == "guest" {
+			errs = append(errs, "RABBITMQ_PASSWORD must not use empty or default guest password in production")
+		}
 	}
 
 	// PostgreSQL validation
@@ -357,8 +431,16 @@ func (c *Config) LogValue() slog.Value {
 			slog.Int("port", c.API.Port),
 			slog.Duration("shutdown_timeout", c.API.ShutdownTimeout),
 			slog.Duration("read_timeout", c.API.ReadTimeout),
+			slog.Duration("read_header_timeout", c.API.ReadHeaderTimeout),
 			slog.Duration("write_timeout", c.API.WriteTimeout),
+			slog.Duration("idle_timeout", c.API.IdleTimeout),
+			slog.Int("max_header_bytes", c.API.MaxHeaderBytes),
 			slog.Int64("max_payload_bytes", c.API.MaxPayloadBytes),
+			slog.Bool("auth_enabled", c.API.AuthEnabled),
+			slog.Int("auth_keys_count", len(c.API.AuthKeys)),
+			slog.Bool("protect_metrics", c.API.ProtectMetrics),
+			slog.Any("trusted_proxies", c.API.TrustedProxies),
+			slog.Any("cors_allowed_origins", c.API.CORSAllowedOrigins),
 		),
 		slog.Group("postgres",
 			slog.String("host", c.Postgres.Host),
@@ -377,6 +459,7 @@ func (c *Config) LogValue() slog.Value {
 			slog.String("user", c.RabbitMQ.User),
 			slog.String("password", "[REDACTED]"),
 			slog.String("vhost", c.RabbitMQ.VHost),
+			slog.Bool("tls_enabled", c.RabbitMQ.TLSEnabled),
 			slog.String("exchange", c.RabbitMQ.Exchange),
 			slog.String("queue", c.RabbitMQ.Queue),
 			slog.String("dlq", c.RabbitMQ.DLQ),
@@ -386,6 +469,7 @@ func (c *Config) LogValue() slog.Value {
 			slog.Int("port", c.Redis.Port),
 			slog.String("password", "[REDACTED]"),
 			slog.Int("db", c.Redis.DB),
+			slog.Bool("tls_enabled", c.Redis.TLSEnabled),
 			slog.Int("rate_limit_rps", c.Redis.RateLimitRPS),
 			slog.Int("rate_limit_burst", c.Redis.RateLimitBurst),
 		),
@@ -440,4 +524,29 @@ func getEnvDuration(key string, defaultVal time.Duration) time.Duration {
 		}
 	}
 	return defaultVal
+}
+
+func getEnvBool(key string, defaultVal bool) bool {
+	if val, ok := os.LookupEnv(key); ok && strings.TrimSpace(val) != "" {
+		if b, err := strconv.ParseBool(strings.TrimSpace(val)); err == nil {
+			return b
+		}
+	}
+	return defaultVal
+}
+
+func getEnvSlice(key string) []string {
+	val, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(val) == "" {
+		return nil
+	}
+	parts := strings.Split(val, ",")
+	res := make([]string, 0, len(parts))
+	for _, p := range parts {
+		trimmed := strings.TrimSpace(p)
+		if trimmed != "" {
+			res = append(res, trimmed)
+		}
+	}
+	return res
 }

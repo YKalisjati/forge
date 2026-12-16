@@ -18,6 +18,7 @@ type Metrics struct {
 	APIActiveRequests      prometheus.Gauge
 	RateLimitExceededTotal prometheus.Counter
 	RateLimitErrorsTotal   prometheus.Counter
+	AuthFailuresTotal      prometheus.Counter
 
 	// Worker Metrics
 	WorkerJobsProcessedTotal *prometheus.CounterVec
@@ -106,6 +107,15 @@ func New(reg prometheus.Registerer) *Metrics {
 			Subsystem: "api",
 			Name:      "rate_limit_errors_total",
 			Help:      "Total count of rate limiter Redis operational or connection errors (failed open).",
+		},
+	)
+
+	m.AuthFailuresTotal = factory.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "forge",
+			Subsystem: "api",
+			Name:      "auth_failures_total",
+			Help:      "Total count of HTTP requests rejected due to missing or invalid authentication credentials.",
 		},
 	)
 

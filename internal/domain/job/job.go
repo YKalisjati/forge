@@ -21,6 +21,9 @@ const (
 	StateCompleted  State = "completed"
 	StateFailed     State = "failed"
 	StateDeadLetter State = "dead_letter"
+
+	// MaxDelaySeconds caps job scheduling delay at 30 days to prevent duration overflow and queue pollution.
+	MaxDelaySeconds = 30 * 24 * 3600
 )
 
 // Standard domain errors
@@ -38,7 +41,7 @@ var (
 	ErrPayloadTooLarge         = errors.New("payload exceeds maximum allowed size")
 	ErrInvalidPriority         = errors.New("priority must be between 0 and 100")
 	ErrInvalidRetries          = errors.New("max_retries must be between 0 and 20")
-	ErrInvalidDelay            = errors.New("delay_seconds cannot be negative")
+	ErrInvalidDelay            = errors.New("delay_seconds must be between 0 and 2592000")
 	ErrPermanent               = errors.New("permanent failure: non-retryable error")
 	ErrPoisonMessage           = errors.New("poison message: rejected to dead letter queue")
 )

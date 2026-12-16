@@ -128,7 +128,7 @@ func main() {
 	if *outputJSON != "" {
 		data, err := json.MarshalIndent(results, "", "  ")
 		if err == nil {
-			_ = os.WriteFile(*outputJSON, data, 0644)
+			_ = os.WriteFile(*outputJSON, data, 0600)
 			fmt.Printf("\nSaved full JSON benchmark report to: %s\n", *outputJSON)
 		}
 	}

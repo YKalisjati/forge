@@ -31,7 +31,8 @@ func (r *IdempotencyRepository) LockKey(ctx context.Context, key string) error {
 
 	h := fnv.New64a()
 	_, _ = h.Write([]byte("idempotency:" + key))
-	lockID := int64(h.Sum64())
+	// Mask to 63 bits so uint64 -> int64 conversion never overflows.
+	lockID := int64(h.Sum64() & 0x7fffffffffffffff) //nolint:gosec // G115: masked to 63 bits, guaranteed <= math.MaxInt64
 
 	query := `SELECT pg_advisory_xact_lock($1);`
 	_, err := db.Exec(ctx, query, lockID)

@@ -188,6 +188,13 @@ func TestEnvOverride(t *testing.T) {
 	t.Setenv("LOG_LEVEL", "debug")
 	t.Setenv("WORKER_CONCURRENCY", "42")
 	t.Setenv("API_SHUTDOWN_TIMEOUT", "45s")
+	t.Setenv("API_AUTH_ENABLED", "true")
+	t.Setenv("API_AUTH_KEYS", "test-key-aaaaaaaaaaaaaaaa")
+	t.Setenv("DB_SSLMODE", "require")
+	t.Setenv("DB_PASSWORD", "strong_prod_db_password_123")
+	t.Setenv("RABBITMQ_PASSWORD", "strong_prod_rmq_password_123")
+	t.Setenv("RABBITMQ_TLS_ENABLED", "true")
+	t.Setenv("REDIS_TLS_ENABLED", "true")
 
 	cfg, err := Load()
 	if err != nil {
@@ -209,4 +216,78 @@ func TestEnvOverride(t *testing.T) {
 	if cfg.API.ShutdownTimeout != 45*time.Second {
 		t.Errorf("expected API_SHUTDOWN_TIMEOUT 45s, got %v", cfg.API.ShutdownTimeout)
 	}
+	if !strings.HasPrefix(cfg.RabbitMQ.URL(), "amqps://") {
+		t.Errorf("expected amqps:// URL when RABBITMQ_TLS_ENABLED=true, got %s", cfg.RabbitMQ.URL())
+	}
+	if !cfg.Redis.TLSEnabled {
+		t.Errorf("expected Redis.TLSEnabled=true")
+	}
+}
+
+func TestProductionSecurityValidation(t *testing.T) {
+	baseProdEnv := func(t *testing.T) {
+		t.Helper()
+		t.Setenv("APP_ENV", "production")
+		t.Setenv("API_AUTH_ENABLED", "true")
+		t.Setenv("API_AUTH_KEYS", "test-key-aaaaaaaaaaaaaaaa")
+		t.Setenv("DB_SSLMODE", "verify-full")
+		t.Setenv("DB_PASSWORD", "strong_prod_db_password_123")
+		t.Setenv("RABBITMQ_PASSWORD", "strong_prod_rmq_password_123")
+	}
+
+	t.Run("rejects disabled auth in production", func(t *testing.T) {
+		baseProdEnv(t)
+		t.Setenv("API_AUTH_ENABLED", "false")
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatal("expected error when API_AUTH_ENABLED=false in production")
+		}
+	})
+
+	t.Run("rejects short auth key in production", func(t *testing.T) {
+		baseProdEnv(t)
+		t.Setenv("API_AUTH_KEYS", "short")
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatal("expected error for short API_AUTH_KEYS in production")
+		}
+	})
+
+	t.Run("rejects sslmode=disable in production", func(t *testing.T) {
+		baseProdEnv(t)
+		t.Setenv("DB_SSLMODE", "disable")
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatal("expected error for DB_SSLMODE=disable in production")
+		}
+	})
+
+	t.Run("rejects default db password in production", func(t *testing.T) {
+		baseProdEnv(t)
+		t.Setenv("DB_PASSWORD", "forge_secret_dev")
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatal("expected error for default DB_PASSWORD in production")
+		}
+	})
+
+	t.Run("rejects default rabbitmq password in production", func(t *testing.T) {
+		baseProdEnv(t)
+		t.Setenv("RABBITMQ_PASSWORD", "guest")
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatal("expected error for default RABBITMQ_PASSWORD in production")
+		}
+	})
+
+	t.Run("rejects wildcard CORS when auth is enabled", func(t *testing.T) {
+		baseProdEnv(t)
+		t.Setenv("API_CORS_ALLOWED_ORIGINS", "*")
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatal("expected error for wildcard CORS with auth enabled")
+		}
+	})
+
+	t.Run("rejects invalid trusted proxy entry", func(t *testing.T) {
+		baseProdEnv(t)
+		t.Setenv("API_TRUSTED_PROXIES", "not-an-ip")
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatal("expected error for invalid API_TRUSTED_PROXIES")
+		}
+	})
 }

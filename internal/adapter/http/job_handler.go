@@ -1,6 +1,7 @@
 package http
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -106,14 +107,27 @@ func (h *JobHandler) HandleSubmitJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 3. Parse JSON
+	// 3. Parse JSON strictly (disallow unknown fields and trailing data)
 	var req SubmitJobRequest
-	if err := json.Unmarshal(bodyBytes, &req); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(bodyBytes))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
 		WriteProblem(w, ProblemDetails{
 			Type:     "https://forge.dev/errors/bad-request",
 			Title:    "Malformed JSON Payload",
 			Status:   http.StatusBadRequest,
 			Detail:   "Request body could not be parsed as valid JSON.",
+			Instance: r.URL.Path,
+			Code:     "MALFORMED_JSON",
+		})
+		return
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		WriteProblem(w, ProblemDetails{
+			Type:     "https://forge.dev/errors/bad-request",
+			Title:    "Malformed JSON Payload",
+			Status:   http.StatusBadRequest,
+			Detail:   "Request body must contain a single JSON object.",
 			Instance: r.URL.Path,
 			Code:     "MALFORMED_JSON",
 		})
@@ -175,10 +189,10 @@ func (h *JobHandler) HandleSubmitJob(w http.ResponseWriter, r *http.Request) {
 	delaySeconds := 0
 	if req.DelaySeconds != nil {
 		delaySeconds = *req.DelaySeconds
-		if delaySeconds < 0 {
+		if delaySeconds < 0 || delaySeconds > domainJob.MaxDelaySeconds {
 			invalidParams = append(invalidParams, InvalidParam{
 				Name:   "delay_seconds",
-				Reason: "must be greater than or equal to 0",
+				Reason: fmt.Sprintf("must be an integer between 0 and %d", domainJob.MaxDelaySeconds),
 			})
 		}
 	}
@@ -397,6 +411,17 @@ func (h *JobHandler) HandleListJobs(w http.ResponseWriter, r *http.Request) {
 	// Parse type filter
 	var typeFilter *string
 	if typeStr := strings.TrimSpace(q.Get("type")); typeStr != "" {
+		if !domainJob.IsAllowedJobType(typeStr) {
+			WriteProblem(w, ProblemDetails{
+				Type:     "https://forge.dev/errors/validation-error",
+				Title:    "Invalid Type Filter",
+				Status:   http.StatusUnprocessableEntity,
+				Detail:   fmt.Sprintf("Unsupported job type filter %q", typeStr),
+				Instance: r.URL.Path,
+				Code:     "VALIDATION_FAILED",
+			})
+			return
+		}
 		typeFilter = &typeStr
 	}
 
@@ -418,9 +443,21 @@ func (h *JobHandler) HandleListJobs(w http.ResponseWriter, r *http.Request) {
 		limit = parsedLimit
 	}
 
-	// Parse cursor
+	// Parse cursor (bounded length to prevent excessive base64 decoding allocations)
+	const maxCursorLength = 512
 	var cursor *domainJob.Cursor
 	if cursorStr := strings.TrimSpace(q.Get("cursor")); cursorStr != "" {
+		if len(cursorStr) > maxCursorLength {
+			WriteProblem(w, ProblemDetails{
+				Type:     "https://forge.dev/errors/validation-error",
+				Title:    "Invalid Cursor",
+				Status:   http.StatusUnprocessableEntity,
+				Detail:   "cursor parameter exceeds maximum allowed length",
+				Instance: r.URL.Path,
+				Code:     "VALIDATION_FAILED",
+			})
+			return
+		}
 		decoded, err := base64.URLEncoding.DecodeString(cursorStr)
 		if err != nil {
 			WriteProblem(w, ProblemDetails{

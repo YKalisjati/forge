@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -22,8 +23,8 @@ func NewClient(ctx context.Context, cfg *config.PostgresConfig) (*Client, error)
 		return nil, fmt.Errorf("unable to parse postgres config: %w", err)
 	}
 
-	poolConfig.MaxConns = int32(cfg.MaxOpenConns)
-	poolConfig.MinConns = int32(cfg.MaxIdleConns)
+	poolConfig.MaxConns = clampToInt32(cfg.MaxOpenConns)
+	poolConfig.MinConns = clampToInt32(cfg.MaxIdleConns)
 	poolConfig.MaxConnLifetime = cfg.ConnMaxLifetime
 
 	connectCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -63,4 +64,14 @@ func (c *Client) Ping(ctx context.Context) (float64, error) {
 		return 0, err
 	}
 	return latency, nil
+}
+
+func clampToInt32(v int) int32 {
+	if v > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	if v < 0 {
+		return 0
+	}
+	return int32(v)
 }

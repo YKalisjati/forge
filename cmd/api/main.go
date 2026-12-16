@@ -96,20 +96,30 @@ func main() {
 		return redisClient.Ping(ctx)
 	})
 
-	// Setup HTTP router with metrics, logging, and rate limiting
+	// Setup HTTP router with security headers, auth, metrics, logging, and rate limiting
+	hideReadinessErrors := cfg.App.Env == config.EnvProduction || cfg.App.Env == config.EnvStaging
 	router := httpAdapter.NewRouter(httpAdapter.ServerOptions{
-		Registry:    healthReg,
-		Logger:      log,
-		JobHandler:  jobHandler,
-		RateLimiter: rateLimiter,
-		Metrics:     metrics.Default(),
+		Registry:            healthReg,
+		Logger:              log,
+		JobHandler:          jobHandler,
+		RateLimiter:         rateLimiter,
+		Metrics:             metrics.Default(),
+		AuthEnabled:         cfg.API.AuthEnabled,
+		AuthKeys:            cfg.API.AuthKeys,
+		ProtectMetrics:      cfg.API.ProtectMetrics,
+		TrustedProxies:      cfg.API.TrustedProxies,
+		CORSAllowedOrigins:  cfg.API.CORSAllowedOrigins,
+		HideReadinessErrors: hideReadinessErrors,
 	})
 
 	server := &http.Server{
-		Addr:         fmt.Sprintf(":%d", cfg.API.Port),
-		Handler:      router,
-		ReadTimeout:  cfg.API.ReadTimeout,
-		WriteTimeout: cfg.API.WriteTimeout,
+		Addr:              fmt.Sprintf(":%d", cfg.API.Port),
+		Handler:           router,
+		ReadTimeout:       cfg.API.ReadTimeout,
+		ReadHeaderTimeout: cfg.API.ReadHeaderTimeout,
+		WriteTimeout:      cfg.API.WriteTimeout,
+		IdleTimeout:       cfg.API.IdleTimeout,
+		MaxHeaderBytes:    cfg.API.MaxHeaderBytes,
 	}
 
 	// Channel to signal server error

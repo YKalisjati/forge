@@ -61,7 +61,7 @@ func (s *Service) SubmitJob(ctx context.Context, idempotencyKey *string, input S
 	if input.MaxRetries < 0 || input.MaxRetries > 20 {
 		return nil, domainJob.ErrInvalidRetries
 	}
-	if input.DelaySeconds < 0 {
+	if input.DelaySeconds < 0 || input.DelaySeconds > domainJob.MaxDelaySeconds {
 		return nil, domainJob.ErrInvalidDelay
 	}
 

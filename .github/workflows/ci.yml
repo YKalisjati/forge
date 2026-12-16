@@ -39,6 +39,9 @@ jobs:
           install-mode: "goinstall"
           args: --timeout=5m
 
+      - name: Run govulncheck (OWASP A06 Dependency Vulnerability Scan)
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
   test:
     name: Unit, Integration & Race Tests
     runs-on: ubuntu-latest

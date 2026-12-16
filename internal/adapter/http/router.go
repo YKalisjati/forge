@@ -2,6 +2,7 @@ package http
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"log/slog"
 	"math"
@@ -24,11 +25,17 @@ import (
 
 // ServerOptions configures HTTP handler behaviors.
 type ServerOptions struct {
-	Registry    *health.Registry
-	Logger      *slog.Logger
-	JobHandler  *JobHandler
-	RateLimiter redis.RateLimiter
-	Metrics     *metrics.Metrics
+	Registry            *health.Registry
+	Logger              *slog.Logger
+	JobHandler          *JobHandler
+	RateLimiter         redis.RateLimiter
+	Metrics             *metrics.Metrics
+	AuthEnabled         bool
+	AuthKeys            []string
+	ProtectMetrics      bool
+	TrustedProxies      []string
+	CORSAllowedOrigins  []string
+	HideReadinessErrors bool
 }
 
 // NewRouter constructs the HTTP handler with standard middleware and routes.
@@ -43,6 +50,10 @@ func NewRouter(opts ServerOptions) http.Handler {
 	r := chi.NewRouter()
 
 	// Base middleware stack
+	r.Use(SecurityHeadersMiddleware)
+	if len(opts.CORSAllowedOrigins) > 0 {
+		r.Use(CORSMiddleware(opts.CORSAllowedOrigins))
+	}
 	r.Use(CorrelationMiddleware)
 	r.Use(MetricsMiddleware(opts.Metrics))
 	r.Use(StructuredLoggerMiddleware(opts.Logger))
@@ -50,25 +61,136 @@ func NewRouter(opts ServerOptions) http.Handler {
 
 	// Liveness & readiness probes
 	r.Get("/healthz", HandleLiveness(opts.Registry))
-	r.Get("/readyz", HandleReadiness(opts.Registry))
+	r.Get("/readyz", HandleReadinessWithOptions(opts.Registry, opts.Logger, opts.HideReadinessErrors))
 
-	// Prometheus metrics endpoint
-	r.Handle("/metrics", promhttp.HandlerFor(opts.Metrics.Registry, promhttp.HandlerOpts{}))
+	// Prometheus metrics endpoint (optionally protected by AuthMiddleware)
+	metricsHandler := promhttp.HandlerFor(opts.Metrics.Registry, promhttp.HandlerOpts{})
+	if opts.AuthEnabled && opts.ProtectMetrics {
+		r.With(AuthMiddleware(opts.AuthKeys, opts.Metrics, opts.Logger)).Handle("/metrics", metricsHandler)
+	} else {
+		r.Handle("/metrics", metricsHandler)
+	}
 
 	// API v1 routes
 	if opts.JobHandler != nil {
 		r.Route("/v1/jobs", func(sub chi.Router) {
+			// Apply rate limiting before auth to mitigate brute-force and scraping across all /v1/jobs endpoints
 			if opts.RateLimiter != nil {
-				sub.With(RateLimitMiddleware(opts.RateLimiter, opts.Metrics, opts.Logger)).Post("/", opts.JobHandler.HandleSubmitJob)
-			} else {
-				sub.Post("/", opts.JobHandler.HandleSubmitJob)
+				sub.Use(RateLimitMiddlewareWithTrustedProxies(opts.RateLimiter, opts.Metrics, opts.Logger, opts.TrustedProxies))
 			}
+			if opts.AuthEnabled {
+				sub.Use(AuthMiddleware(opts.AuthKeys, opts.Metrics, opts.Logger))
+			}
+			sub.Post("/", opts.JobHandler.HandleSubmitJob)
 			sub.Get("/", opts.JobHandler.HandleListJobs)
 			sub.Get("/{id}", opts.JobHandler.HandleGetJob)
 		})
 	}
 
 	return r
+}
+
+// SecurityHeadersMiddleware attaches standard OWASP HTTP security headers to every response.
+func SecurityHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+		h.Set("Cache-Control", "no-store")
+		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+			h.Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// CORSMiddleware enforces an explicit origin allowlist without reflecting untrusted origins.
+func CORSMiddleware(allowedOrigins []string) func(http.Handler) http.Handler {
+	allowed := make(map[string]struct{}, len(allowedOrigins))
+	for _, o := range allowedOrigins {
+		allowed[o] = struct{}{}
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			origin := r.Header.Get("Origin")
+			if origin != "" {
+				w.Header().Add("Vary", "Origin")
+				if _, ok := allowed[origin]; ok {
+					w.Header().Set("Access-Control-Allow-Origin", origin)
+					w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+					w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key, X-API-Key, X-Request-ID, X-Correlation-ID")
+					w.Header().Set("Access-Control-Max-Age", "600")
+				}
+			}
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// AuthMiddleware enforces API key authentication via Authorization: Bearer <key> or X-API-Key: <key>
+// using constant-time comparison to prevent timing side-channel attacks.
+func AuthMiddleware(validKeys []string, m *metrics.Metrics, log *slog.Logger) func(http.Handler) http.Handler {
+	keyBytes := make([][]byte, 0, len(validKeys))
+	for _, k := range validKeys {
+		if k != "" {
+			keyBytes = append(keyBytes, []byte(k))
+		}
+	}
+
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			token := extractAPIKey(r)
+			if token == "" || !matchAnyKeyConstantTime([]byte(token), keyBytes) {
+				if m != nil && m.AuthFailuresTotal != nil {
+					m.AuthFailuresTotal.Inc()
+				}
+				if log != nil {
+					log.WarnContext(r.Context(), "authentication failed",
+						slog.String("method", r.Method),
+						slog.String("path", normalizePath(r.URL.Path)),
+						slog.String("remote_addr", r.RemoteAddr),
+					)
+				}
+				w.Header().Set("WWW-Authenticate", `Bearer realm="forge"`)
+				WriteProblem(w, ProblemDetails{
+					Type:     "https://forge.dev/errors/unauthorized",
+					Title:    "Unauthorized",
+					Status:   http.StatusUnauthorized,
+					Detail:   "Valid authentication credentials are required to access this resource.",
+					Instance: r.URL.Path,
+					Code:     "UNAUTHORIZED",
+				})
+				return
+			}
+
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func extractAPIKey(r *http.Request) string {
+	authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(authHeader) > 7 && strings.EqualFold(authHeader[:7], "Bearer ") {
+		return strings.TrimSpace(authHeader[7:])
+	}
+	return strings.TrimSpace(r.Header.Get("X-API-Key"))
+}
+
+func matchAnyKeyConstantTime(candidate []byte, validKeys [][]byte) bool {
+	matched := 0
+	for _, k := range validKeys {
+		if len(candidate) == len(k) && subtle.ConstantTimeCompare(candidate, k) == 1 {
+			matched = 1
+		}
+	}
+	return matched == 1
 }
 
 type contextKey string
@@ -79,16 +201,16 @@ const RequestIDKey contextKey = "request_id"
 // CorrelationIDKey is the context key for the distributed correlation ID.
 const CorrelationIDKey contextKey = "correlation_id"
 
-// CorrelationMiddleware ensures each request has X-Request-ID and X-Correlation-ID headers and context values.
+// CorrelationMiddleware ensures each request has sanitized X-Request-ID and X-Correlation-ID headers and context values.
 func CorrelationMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		reqID := r.Header.Get("X-Request-ID")
+		reqID := sanitizeHeaderID(r.Header.Get("X-Request-ID"))
 		if reqID == "" {
 			reqID = uuid.NewString()
 		}
 		w.Header().Set("X-Request-ID", reqID)
 
-		corrID := r.Header.Get("X-Correlation-ID")
+		corrID := sanitizeHeaderID(r.Header.Get("X-Correlation-ID"))
 		if corrID == "" {
 			corrID = reqID
 		}
@@ -102,6 +224,25 @@ func CorrelationMiddleware(next http.Handler) http.Handler {
 
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+// sanitizeHeaderID prevents header/log injection by enforcing a max length (128) and strict character allowlist.
+func sanitizeHeaderID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 128 {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		valid := (c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.'
+		if !valid {
+			return ""
+		}
+	}
+	return s
 }
 
 // RequestIDMiddleware retains backwards compatibility for RequestIDKey.
@@ -148,27 +289,19 @@ func normalizePath(path string) string {
 }
 
 // RateLimitMiddleware enforces configurable submission rate limiting with a fail-open policy.
+// By default, X-Forwarded-For is ignored to prevent client IP spoofing unless trusted proxies are configured.
 func RateLimitMiddleware(limiter redis.RateLimiter, m *metrics.Metrics, log *slog.Logger) func(http.Handler) http.Handler {
+	return RateLimitMiddlewareWithTrustedProxies(limiter, m, log, nil)
+}
+
+// RateLimitMiddlewareWithTrustedProxies enforces rate limiting while only trusting X-Forwarded-For
+// when the direct peer IP matches one of the configured trusted proxy IPs or CIDRs.
+func RateLimitMiddlewareWithTrustedProxies(limiter redis.RateLimiter, m *metrics.Metrics, log *slog.Logger, trustedProxies []string) func(http.Handler) http.Handler {
+	trustedNets, trustedIPs := parseTrustedProxies(trustedProxies)
+
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			clientIP := r.Header.Get("X-Forwarded-For")
-			if clientIP != "" {
-				// Take first proxy hop
-				if idx := strings.Index(clientIP, ","); idx != -1 {
-					clientIP = strings.TrimSpace(clientIP[:idx])
-				}
-			} else {
-				host, _, err := net.SplitHostPort(r.RemoteAddr)
-				if err == nil {
-					clientIP = host
-				} else {
-					clientIP = r.RemoteAddr
-				}
-			}
-
-			if clientIP == "" {
-				clientIP = "unknown"
-			}
+			clientIP := resolveClientIP(r, trustedNets, trustedIPs)
 
 			res, err := limiter.Allow(r.Context(), clientIP)
 			w.Header().Set("X-RateLimit-Limit", strconv.Itoa(res.Limit))
@@ -210,6 +343,66 @@ func RateLimitMiddleware(limiter redis.RateLimiter, m *metrics.Metrics, log *slo
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+func parseTrustedProxies(entries []string) ([]*net.IPNet, []net.IP) {
+	var nets []*net.IPNet
+	var ips []net.IP
+	for _, entry := range entries {
+		if _, cidr, err := net.ParseCIDR(entry); err == nil {
+			nets = append(nets, cidr)
+			continue
+		}
+		if ip := net.ParseIP(entry); ip != nil {
+			ips = append(ips, ip)
+		}
+	}
+	return nets, ips
+}
+
+func isTrustedProxy(peerIP net.IP, nets []*net.IPNet, ips []net.IP) bool {
+	if peerIP == nil {
+		return false
+	}
+	for _, ip := range ips {
+		if ip.Equal(peerIP) {
+			return true
+		}
+	}
+	for _, n := range nets {
+		if n.Contains(peerIP) {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveClientIP(r *http.Request, trustedNets []*net.IPNet, trustedIPs []net.IP) string {
+	peerHost, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		peerHost = r.RemoteAddr
+	}
+	peerIP := net.ParseIP(strings.TrimSpace(peerHost))
+
+	if len(trustedNets) > 0 || len(trustedIPs) > 0 {
+		if isTrustedProxy(peerIP, trustedNets, trustedIPs) {
+			if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+				first := xff
+				if idx := strings.Index(xff, ","); idx != -1 {
+					first = xff[:idx]
+				}
+				first = strings.TrimSpace(first)
+				if net.ParseIP(first) != nil {
+					return first
+				}
+			}
+		}
+	}
+
+	if peerHost == "" {
+		return "unknown"
+	}
+	return peerHost
 }
 
 // StructuredLoggerMiddleware logs each HTTP request using slog.
@@ -256,6 +449,11 @@ func HandleLiveness(reg *health.Registry) http.HandlerFunc {
 
 // HandleReadiness returns the readiness probe response.
 func HandleReadiness(reg *health.Registry) http.HandlerFunc {
+	return HandleReadinessWithOptions(reg, slog.Default(), false)
+}
+
+// HandleReadinessWithOptions returns the readiness probe response, optionally hiding internal dependency error details.
+func HandleReadinessWithOptions(reg *health.Registry, log *slog.Logger, hideErrors bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if reg == nil {
@@ -264,6 +462,20 @@ func HandleReadiness(reg *health.Registry) http.HandlerFunc {
 			return
 		}
 		res := reg.Readiness(r.Context())
+		if hideErrors {
+			for name, check := range res.Checks {
+				if check.Status == health.StatusFail && check.Error != "" {
+					if log != nil {
+						log.WarnContext(r.Context(), "readiness dependency check failed",
+							slog.String("dependency", name),
+							slog.String("error", check.Error),
+						)
+					}
+					check.Error = "dependency unavailable"
+					res.Checks[name] = check
+				}
+			}
+		}
 		if res.Status == health.StatusPass {
 			w.WriteHeader(http.StatusOK)
 		} else {

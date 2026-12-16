@@ -13,6 +13,7 @@ linters:
     - misspell
     - unconvert
     - revive
+    - gosec
 
 issues:
   exclude-dirs:

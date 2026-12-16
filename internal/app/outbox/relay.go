@@ -315,7 +315,7 @@ func (r *Relay) CalculateBackoff(attempt int) time.Duration {
 	if jitterMax <= 0 {
 		jitterMax = int64(50 * time.Millisecond)
 	}
-	jitter := time.Duration(rand.Int63n(jitterMax))
+	jitter := time.Duration(rand.Int63n(jitterMax)) //nolint:gosec // G404: non-cryptographic jitter for retry backoff
 
 	return delay + jitter
 }
